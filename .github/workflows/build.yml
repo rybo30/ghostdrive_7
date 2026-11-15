@@ -44,8 +44,8 @@ jobs:
           name: GhostDriveAgents-Windows
           path: GhostDriveAgents-Windows.zip
 
-  build-mac:
-    runs-on: macos-latest
+  build-mac-intel:
+    runs-on: macos-13  # Dedicated Intel x86_64 runner
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,35 +55,62 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip cache purge
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          
-          # Compile llama-cpp-python from source on Mac to entirely bypass wheel zip/CRC corruption errors
-          pip install --no-cache-dir --no-binary=llama-cpp-python llama-cpp-python
-          
+          pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build Mac
+      - name: Build Mac Intel
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"  # Ensures backward compatibility across older/newer macOS
         run: |
           pyinstaller --noconfirm --clean GhostDrive.spec
           pyinstaller --noconfirm --clean GhostDriveAgents.spec
 
       - name: Compress
         run: |
-          zip -r GhostDrive-macOS.zip dist/GhostDrive.app
-          zip -r GhostDriveAgents-macOS.zip dist/GhostDriveAgents.app
+          zip -r GhostDrive-macOS-Intel.zip dist/GhostDrive.app
+          zip -r GhostDriveAgents-macOS-Intel.zip dist/GhostDriveAgents.app
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GhostDrive-macOS
-          path: GhostDrive-macOS.zip
+          name: GhostDrive-macOS-Intel
+          path: GhostDrive-macOS-Intel.zip
+
+  build-mac-arm:
+    runs-on: macos-latest  # Apple Silicon arm64 runner (covers M1, M3, M4)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir --no-binary=llama-cpp-python llama-cpp-python
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build Mac Apple Silicon
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"  # Ensures backward compatibility for Apple Silicon
+        run: |
+          pyinstaller --noconfirm --clean GhostDrive.spec
+          pyinstaller --noconfirm --clean GhostDriveAgents.spec
+
+      - name: Compress
+        run: |
+          zip -r GhostDrive-macOS-Apple.zip dist/GhostDrive.app
+          zip -r GhostDriveAgents-macOS-Apple.zip dist/GhostDriveAgents.app
+
       - uses: actions/upload-artifact@v4
         with:
-          name: GhostDriveAgents-macOS
-          path: GhostDriveAgents-macOS.zip
+          name: GhostDrive-macOS-Apple
+          path: GhostDrive-macOS-Apple.zip
 
-  build-linux:
+  build-linux-x64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,21 +125,34 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build
+      - name: Build Linux x64
         run: |
           pyinstaller --noconfirm --clean GhostDrive.spec
           pyinstaller --noconfirm --clean GhostDriveAgents.spec
 
       - name: Compress
         run: |
-          tar -czvf GhostDrive-Linux.tar.gz -C dist GhostDrive
-          tar -czvf GhostDriveAgents-Linux.tar.gz -C dist GhostDriveAgents
+          tar -czvf GhostDrive-Linux-x64.tar.gz -C dist GhostDrive
+          tar -czvf GhostDriveAgents-Linux-x64.tar.gz -C dist GhostDriveAgents
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GhostDrive-Linux
-          path: GhostDrive-Linux.tar.gz
-      - uses: actions/upload-artifact@v4
+          name: GhostDrive-Linux-x64
+          path: GhostDrive-Linux-x64.tar.gz
+
+  build-linux-rpi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up QEMU for ARM emulation
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and extract Raspberry Pi binary via Docker
+        uses: docker/build-push-action@v5
         with:
-          name: GhostDriveAgents-Linux
-          path: GhostDriveAgents-Linux.tar.gz
+          context: .
+          push: false
+          platforms: linux/arm64
+          tags: ghostdrive-rpi:latest
+          load: true
