@@ -81,46 +81,14 @@ jobs:
           name: GhostDriveAgents-macOS-Intel
           path: GhostDriveAgents-macOS-Intel.zip
 
-  build-mac-macos14:
-    runs-on: macos-14  # Sonoma target build (Apple Silicon)
+  build-mac-apple-silicon:
+    runs-on: macos-15  # Supported Apple Silicon runner (M1, M3, M4)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          CMAKE_ARGS="-DGGML_METAL=on" pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/metal
-          pip install -r requirements.txt
-          pip install pyinstaller
-      - name: Build macOS 14 Target
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
-        run: |
-          pyinstaller --noconfirm --clean GhostDrive.spec
-          pyinstaller --noconfirm --clean GhostDriveAgents.spec
-      - name: Compress
-        run: |
-          zip -r GhostDrive-macOS-14.zip dist/GhostDrive.app
-          zip -r GhostDriveAgents-macOS-14.zip dist/GhostDriveAgents.app
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GhostDrive-macOS-14
-          path: GhostDrive-macOS-14.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GhostDriveAgents-macOS-14
-          path: GhostDriveAgents-macOS-14.zip
 
-  build-mac-macos15:
-    runs-on: macos-15  # Sequoia/Tahoe target build (Apple Silicon)
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -128,24 +96,27 @@ jobs:
           CMAKE_ARGS="-DGGML_METAL=on" pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/metal
           pip install -r requirements.txt
           pip install pyinstaller
-      - name: Build macOS 15 Target
+
+      - name: Build Apple Silicon Target
         env:
-          MACOSX_DEPLOYMENT_TARGET: "15.0"
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           pyinstaller --noconfirm --clean GhostDrive.spec
           pyinstaller --noconfirm --clean GhostDriveAgents.spec
+
       - name: Compress
         run: |
-          zip -r GhostDrive-macOS-15.zip dist/GhostDrive.app
-          zip -r GhostDriveAgents-macOS-15.zip dist/GhostDriveAgents.app
+          zip -r GhostDrive-macOS-Apple.zip dist/GhostDrive.app
+          zip -r GhostDriveAgents-macOS-Apple.zip dist/GhostDriveAgents.app
+
       - uses: actions/upload-artifact@v4
         with:
-          name: GhostDrive-macOS-15
-          path: GhostDrive-macOS-15.zip
+          name: GhostDrive-macOS-Apple
+          path: GhostDrive-macOS-Apple.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: GhostDriveAgents-macOS-15
-          path: GhostDriveAgents-macOS-15.zip
+          name: GhostDriveAgents-macOS-Apple
+          path: GhostDriveAgents-macOS-Apple.zip
 
   build-linux-x64:
     runs-on: ubuntu-latest
