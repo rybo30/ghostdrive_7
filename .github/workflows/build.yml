@@ -62,7 +62,7 @@ jobs:
 
       - name: Build Mac Intel
         env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"  # Ensures backward compatibility across older/newer macOS
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           pyinstaller --noconfirm --clean GhostDrive.spec
           pyinstaller --noconfirm --clean GhostDriveAgents.spec
@@ -76,9 +76,13 @@ jobs:
         with:
           name: GhostDrive-macOS-Intel
           path: GhostDrive-macOS-Intel.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GhostDriveAgents-macOS-Intel
+          path: GhostDriveAgents-macOS-Intel.zip
 
   build-mac-arm:
-    runs-on: macos-latest  # Apple Silicon arm64 runner (covers M1, M3, M4)
+    runs-on: macos-latest  # Apple Silicon arm64 runner (M1, M3, M4)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -95,7 +99,7 @@ jobs:
 
       - name: Build Mac Apple Silicon
         env:
-          MACOSX_DEPLOYMENT_TARGET: "12.0"  # Ensures backward compatibility for Apple Silicon
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           pyinstaller --noconfirm --clean GhostDrive.spec
           pyinstaller --noconfirm --clean GhostDriveAgents.spec
@@ -109,6 +113,10 @@ jobs:
         with:
           name: GhostDrive-macOS-Apple
           path: GhostDrive-macOS-Apple.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GhostDriveAgents-macOS-Apple
+          path: GhostDriveAgents-macOS-Apple.zip
 
   build-linux-x64:
     runs-on: ubuntu-latest
@@ -139,20 +147,7 @@ jobs:
         with:
           name: GhostDrive-Linux-x64
           path: GhostDrive-Linux-x64.tar.gz
-
-  build-linux-rpi:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up QEMU for ARM emulation
-        uses: docker/setup-qemu-action@v3
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      - name: Build and extract Raspberry Pi binary via Docker
-        uses: docker/build-push-action@v5
+      - uses: actions/upload-artifact@v4
         with:
-          context: .
-          push: false
-          platforms: linux/arm64
-          tags: ghostdrive-rpi:latest
-          load: true
+          name: GhostDriveAgents-Linux-x64
+          path: GhostDriveAgents-Linux-x64.tar.gz
