@@ -2,35 +2,41 @@
 import os
 import platform
 import llama_cpp
+from PyInstaller.utils.hooks import collect_dynamic_libs
 
 is_mac = platform.system() == 'Darwin'
 is_windows = platform.system() == 'Windows'
+
+# Do not strip relocation tables on Windows or it breaks python312.dll memory mapping
 should_strip = not is_windows
 
 ghost_ico = os.path.join('core', 'Everything_else', 'ghost.ico')
 ghost_icns = os.path.join('core', 'Everything_else', 'ghost.icns')
 
-icon_datas = []
+bundled_datas = []
 if os.path.exists(ghost_ico):
-    icon_datas.append((ghost_ico, os.path.join('core', 'Everything_else')))
+    bundled_datas.append((ghost_ico, os.path.join('core', 'Everything_else')))
 if os.path.exists(ghost_icns):
-    icon_datas.append((ghost_icns, os.path.join('core', 'Everything_else')))
+    bundled_datas.append((ghost_icns, os.path.join('core', 'Everything_else')))
 
-# Automatically bundle the full llama_cpp package directory including its native lib binaries
+# Bundle the full llama_cpp package directory (including lib/)
 llama_cpp_dir = os.path.dirname(llama_cpp.__file__)
-icon_datas.append((llama_cpp_dir, 'llama_cpp'))
+bundled_datas.append((llama_cpp_dir, 'llama_cpp'))
+
+# Explicitly collect native shared libraries (.dll / .dylib / .so) for dependency tracking
+bundled_binaries = collect_dynamic_libs('llama_cpp')
 
 a = Analysis(
     ['core/Everything_else/agents/daemon.py'],
     pathex=[
-        '.', 
-        'core', 
-        'core/Everything_else', 
-        'core/Everything_else/agents', 
-        'core/Everything_else/agents/tools'
+        '.',
+        'core',
+        'core/Everything_else',
+        'core/Everything_else/agents',
+        'core/Everything_else/agents/tools',
     ],
-    binaries=[],
-    datas=icon_datas,
+    binaries=bundled_binaries,
+    datas=bundled_datas,
     hiddenimports=[
         'core.Everything_else.agents.agent_manifest',
         'core.Everything_else.agents.decrypt_agent',
@@ -55,6 +61,7 @@ a = Analysis(
         'core.Everything_else.agents.tools.web_reader_tool',
         'core.Everything_else.agents.tools.web_search_tool',
         'llama_cpp',
+        'llama_cpp.llama_cpp',
         'cryptography',
         'psutil',
         'requests',
@@ -69,12 +76,12 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'matplotlib', 
-        'tkinter.test', 
-        'unit_test', 
-        'pyqtgraph', 
-        'torch.tests', 
-        'numpy.tests'
+        'matplotlib',
+        'tkinter.test',
+        'unit_test',
+        'pyqtgraph',
+        'torch.tests',
+        'numpy.tests',
     ],
     noarchive=False,
 )

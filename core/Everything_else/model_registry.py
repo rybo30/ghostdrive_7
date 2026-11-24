@@ -13,19 +13,48 @@ from core.paths import MODELS_DIR, EVERYTHING_ELSE, BASE_PATH
 
 # 2. THE DLL SHIELD (Must run BEFORE the llama_cpp import)
 def setup_sovereign_dlls():
-    if getattr(sys, 'frozen', False):
-        bundle_dir = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
-        llama_path = os.path.join(bundle_dir, "llama_cpp")
-    else:
-        llama_path = os.path.join(BASE_PATH, "Windows", "_internal", "llama_cpp")
+    """Registers native llama_cpp shared library directories across platforms and frozen builds."""
+    candidate_dirs = []
 
-    if os.path.exists(llama_path):
-        os.environ['PATH'] = llama_path + os.pathsep + os.environ['PATH']
-        try:
-            os.add_dll_directory(llama_path)
-        except (AttributeError, OSError):
-            pass
-    return llama_path
+    if getattr(sys, "frozen", False):
+        bundle_dir = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+        candidate_dirs.extend([
+            os.path.join(bundle_dir, "llama_cpp", "lib"),
+            os.path.join(bundle_dir, "llama_cpp"),
+        ])
+    else:
+        candidate_dirs.extend([
+            os.path.join(BASE_PATH, "Windows", "_internal", "llama_cpp", "lib"),
+            os.path.join(BASE_PATH, "Windows", "_internal", "llama_cpp"),
+            os.path.join(BASE_PATH, "_internal", "llama_cpp", "lib"),
+            os.path.join(BASE_PATH, "_internal", "llama_cpp"),
+        ])
+
+    # Also check directly alongside the installed llama_cpp package if present
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("llama_cpp")
+        if spec and spec.origin:
+            pkg_dir = os.path.dirname(spec.origin)
+            candidate_dirs.extend([
+                os.path.join(pkg_dir, "lib"),
+                pkg_dir,
+            ])
+    except Exception:
+        pass
+
+    registered = []
+    for path in candidate_dirs:
+        if path and os.path.isdir(path) and path not in registered:
+            registered.append(path)
+            os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
+            if sys.platform.startswith("win"):
+                try:
+                    os.add_dll_directory(path)
+                except (AttributeError, OSError):
+                    pass
+
+    return registered[0] if registered else ""
 
 # Execute the shield
 setup_sovereign_dlls()

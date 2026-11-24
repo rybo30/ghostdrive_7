@@ -3,6 +3,7 @@ import os
 import platform
 import llama_cpp
 import whisper
+from PyInstaller.utils.hooks import collect_dynamic_libs
 
 is_mac = platform.system() == 'Darwin'
 is_windows = platform.system() == 'Windows'
@@ -13,25 +14,27 @@ should_strip = not is_windows
 ghost_ico = os.path.join('core', 'Everything_else', 'ghost.ico')
 ghost_icns = os.path.join('core', 'Everything_else', 'ghost.icns')
 
-icon_datas = []
+bundled_datas = []
 if os.path.exists(ghost_ico):
-    icon_datas.append((ghost_ico, os.path.join('core', 'Everything_else')))
+    bundled_datas.append((ghost_ico, os.path.join('core', 'Everything_else')))
 if os.path.exists(ghost_icns):
-    icon_datas.append((ghost_icns, os.path.join('core', 'Everything_else')))
+    bundled_datas.append((ghost_icns, os.path.join('core', 'Everything_else')))
 
-# Automatically bundle the full llama_cpp package directory including its native lib binaries
+# Bundle the full llama_cpp package directory (including lib/) and Whisper package assets
 llama_cpp_dir = os.path.dirname(llama_cpp.__file__)
-icon_datas.append((llama_cpp_dir, 'llama_cpp'))
+bundled_datas.append((llama_cpp_dir, 'llama_cpp'))
 
-# Automatically bundle Whisper package assets (tokenizers, normalizers, filters)
 whisper_dir = os.path.dirname(whisper.__file__)
-icon_datas.append((whisper_dir, 'whisper'))
+bundled_datas.append((whisper_dir, 'whisper'))
+
+# Explicitly collect native shared libraries (.dll / .dylib / .so) for dependency tracking
+bundled_binaries = collect_dynamic_libs('llama_cpp')
 
 a = Analysis(
     ['main.py'],
-    pathex=['.', 'core', 'core/Everything_else'], 
-    binaries=[],
-    datas=icon_datas, 
+    pathex=['.', 'core', 'core/Everything_else'],
+    binaries=bundled_binaries,
+    datas=bundled_datas,
     hiddenimports=[
         'core.identity',
         'core.matchmaker',
@@ -91,6 +94,7 @@ a = Analysis(
         'core.Everything_else.agents.telegram_bot',
         'core.Everything_else.agents.tool_runner',
         'llama_cpp',
+        'llama_cpp.llama_cpp',
         'sounddevice',
         'whisper',
         'numpy',
@@ -106,7 +110,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['matplotlib', 'tkinter.test', 'unit_test', 'torch.tests', 'numpy.tests'], 
+    excludes=['matplotlib', 'tkinter.test', 'unit_test', 'torch.tests', 'numpy.tests'],
     noarchive=False,
 )
 
@@ -121,7 +125,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=should_strip,
-    upx=False, 
+    upx=False,
     console=True,
     icon=ghost_ico if (not is_mac and os.path.exists(ghost_ico)) else None,
 )
