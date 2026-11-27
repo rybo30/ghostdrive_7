@@ -34,32 +34,6 @@ RUNTIME_DIR_PATH = Path(get_agent_runtime_dir()).resolve()
 RUNTIME_DIR_PATH.mkdir(parents=True, exist_ok=True)
 BOOT_LOG_PATH = RUNTIME_DIR_PATH / "daemon_boot.log"
 
-
-CRASH_LOG_PATH = RUNTIME_DIR_PATH / "daemon_crash.log"
-SENTINEL_LOCK_PATH = RUNTIME_DIR_PATH / ".daemon_running.lock"
-
-
-def write_crash_report(source: str, summary: str, tb_text: str = "") -> Path:
-    """Appends a structured, timestamped crash entry to daemon_crash.log."""
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    entry = (
-        f"\n{'=' * 60}\n"
-        f"[{timestamp}] CRASH SOURCE: {source}\n"
-        f"SUMMARY: {summary}\n"
-        f"{tb_text if tb_text else '(No Python traceback — possible native/C++ or OS termination)'}\n"
-        f"{'=' * 60}\n"
-    )
-    try:
-        CRASH_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(entry)
-    except Exception as log_err:
-        logging.error(f"Failed writing crash log: {log_err}")
-    return CRASH_LOG_PATH
-
-
-
-
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] %(message)s",
@@ -162,9 +136,6 @@ class SignalledHandler(logging.Handler):
 class MultiAgentDaemonHUD(QWidget):
     log_signal = Signal(str)
     status_signal = Signal(str, str)
-    crash_signal = Signal(str, str, object)  # (source, error_summary, chat_id_or_None)
-
-
 
     def __init__(self, **kwargs):
         super().__init__()
@@ -391,12 +362,6 @@ class MultiAgentDaemonHUD(QWidget):
         self.log_signal.connect(self.append_log_message)
         self.status_signal.connect(self.set_status_badge)
 
-        self.crash_signal.connect(self._on_agent_crash_ui)
-        self._install_crash_hooks()
-        QTimer.singleShot(1500, self._check_previous_unclean_exit)
-
-
-
     def toggle_hud_mode(self, enabled: bool):
         self.is_expanded = enabled
         self.terminal_panel.setVisible(enabled)
@@ -463,10 +428,8 @@ class MultiAgentDaemonHUD(QWidget):
                 task_processor=make_processor(config),
                 db_name=db_filename,
                 key_path=key_path,
-                shutdown_callback=self.trigger_daemon_kill_switch,
-                crash_callback=lambda src, err, cid, name=agent_name: self.crash_signal.emit(f"{name} ({src})", err, cid)
+                shutdown_callback=self.trigger_daemon_kill_switch
             )
-
             gateway.start()
             self.gateways[agent_id] = gateway
             logging.info(f"Telegram Gateway wired & active for agent '{agent_name}' with encrypted state support.")
@@ -499,12 +462,9 @@ class MultiAgentDaemonHUD(QWidget):
                 self.status_signal.emit("IDLE", "#10B981")
                 return responses
             except Exception as e:
-                tb_str = traceback.format_exc()
                 logging.error(f"[{agent_name}] Execution failed: {e}", exc_info=True)
-                write_crash_report(agent_name, str(e), tb_str)
                 self.status_signal.emit("ERROR", "#EF4444")
-                self.crash_signal.emit(agent_name, str(e), chat_id)
-                return [f"⚠️ {agent_name} encountered an error: {str(e)}\n\nA crash log was saved on the host machine."]
+                return [f"Error executing task: {str(e)}"]
 
     def trigger_daemon_kill_switch(self, kill_switch: bool = True):
         """Called when /kill command is received from Telegram."""
@@ -556,72 +516,8 @@ class MultiAgentDaemonHUD(QWidget):
         threading.Thread(target=_execute_purge_and_shutdown, daemon=True).start()
 
 
-#################################
-# Crash Alert Helpers
-#################################
-    def _install_crash_hooks(self):
-        """Routes uncaught main-thread and worker-thread exceptions to crash log + UI/Telegram alerts."""
-        def _handle_sys_exc(exc_type, exc_value, exc_tb):
-            if issubclass(exc_type, KeyboardInterrupt):
-                sys.__excepthook__(exc_type, exc_value, exc_tb)
-                return
-            tb_str = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-            logging.critical(f"UNCAUGHT MAIN EXCEPTION:\n{tb_str}")
-            write_crash_report("MainThread", str(exc_value), tb_str)
-            self.crash_signal.emit("Daemon Runtime", str(exc_value), None)
 
-        def _handle_thread_exc(args):
-            tb_str = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
-            t_name = args.thread.name if args.thread else "BackgroundThread"
-            logging.critical(f"UNCAUGHT THREAD EXCEPTION ({t_name}):\n{tb_str}")
-            write_crash_report(f"Thread:{t_name}", str(args.exc_value), tb_str)
-            self.crash_signal.emit(f"Worker ({t_name})", str(args.exc_value), None)
 
-        sys.excepthook = _handle_sys_exc
-        threading.excepthook = _handle_thread_exc
-
-    def _check_previous_unclean_exit(self):
-        """Detects if the previous daemon session terminated unexpectedly (e.g., native crash) and alerts user."""
-        had_unclean_exit = SENTINEL_LOCK_PATH.exists()
-        try:
-            SENTINEL_LOCK_PATH.write_text(f"PID={os.getpid()} STARTED={datetime.now().isoformat()}", encoding="utf-8")
-        except Exception:
-            pass
-
-        if had_unclean_exit:
-            msg = "Previous GhostDrive daemon session exited unexpectedly without shutting down cleanly."
-            logging.warning(f"[CRASH SENTINEL] {msg}")
-            write_crash_report("PreviousSessionSentinel", msg)
-            self.crash_signal.emit("Previous Session Recovery", msg, None)
-
-    def _on_agent_crash_ui(self, source: str, summary: str, chat_id: object = None):
-        """Main-thread handler: updates HUD, notifies Telegram user, and displays non-blocking alert."""
-        self.set_status_badge("ERROR", "#EF4444")
-        if not self.is_expanded:
-            self.hud_toggle.setChecked(True)
-
-        alert_text = (
-            f"🚨 GhostDrive Agent Alert ({source})\n\n"
-            f"{summary}\n\n"
-            f"Crash log saved to:\n{CRASH_LOG_PATH}"
-        )
-
-        # Notify via Telegram if a gateway has an active or fallback chat_id
-        for gateway in self.gateways.values():
-            target_chat = chat_id or gateway.get_fallback_chat_id()
-            if target_chat:
-                try:
-                    gateway.send_message(target_chat, alert_text)
-                except Exception:
-                    pass
-
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Critical)
-        box.setWindowTitle("GhostDrive Agent Alert")
-        box.setText(f"An agent error occurred in {source}.")
-        box.setInformativeText(f"{summary}\n\nDetails logged to:\n{CRASH_LOG_PATH}")
-        box.setStandardButtons(QMessageBox.Ok)
-        box.open()  # Non-blocking so background polling isn't frozen
 
 
     def setup_logging(self):
@@ -645,11 +541,6 @@ class MultiAgentDaemonHUD(QWidget):
             gateway.stop()
         if hasattr(self, 'ram_mgr') and self.ram_mgr:
             self.ram_mgr.shutdown()
-        try:
-            if SENTINEL_LOCK_PATH.exists():
-                SENTINEL_LOCK_PATH.unlink()
-        except Exception:
-            pass
         event.accept()
 
 

@@ -11,13 +11,9 @@ from core.paths import HOST_MODELS_DIR, MODELS_DIR
 IDLE_TIMEOUT_SECONDS = 600  # 10 minutes
 
 
-DEFAULT_N_CTX = 4096
-
-
 class RAMManager:
-    def __init__(self, idle_timeout: int = IDLE_TIMEOUT_SECONDS, n_ctx: int = DEFAULT_N_CTX, **kwargs):
+    def __init__(self, idle_timeout: int = IDLE_TIMEOUT_SECONDS, **kwargs):
         self.idle_timeout = idle_timeout
-        self.n_ctx = n_ctx
         self.current_model_name = None
         self.configured_model_path = None
         self.model_instance = None
@@ -62,7 +58,7 @@ class RAMManager:
 
         self.model_instance = Llama(
             model_path=resolved_path,
-            n_ctx=self.n_ctx,
+            n_ctx=4096,
             n_threads=os.cpu_count() or 4,
             verbose=False
         )
@@ -79,27 +75,6 @@ class RAMManager:
 
         with self._lock:
             self._load_model_unsafe(target_filename)
-
-
-    def estimate_tokens(self, text: str) -> int:
-        """Estimates token count using the loaded llama tokenizer if available, else a safe char heuristic."""
-        if not text:
-            return 0
-        with self._lock:
-            if self.model_instance is not None and hasattr(self.model_instance, "tokenize"):
-                try:
-                    return len(self.model_instance.tokenize(text.encode("utf-8", errors="ignore")))
-                except Exception:
-                    pass
-        # Conservative ~3.5 chars/token + small safety buffer
-        return int(len(text) / 3.5) + 16
-
-    def get_available_input_tokens(self, reserved_output_tokens: int = 512, safety_margin: int = 128) -> int:
-        """Returns the maximum safe prompt token budget for a single inference call."""
-        budget = self.n_ctx - reserved_output_tokens - safety_margin
-        return max(256, budget)
-
-
 
     def generate_response(self, prompt: str, model_filename: str = None, max_tokens: int = 512) -> str:
         """
