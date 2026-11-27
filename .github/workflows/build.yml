@@ -67,6 +67,7 @@ jobs:
           python -m pip cache purge
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           CMAKE_ARGS="-DGGML_METAL=off -DGGML_NATIVE=off" pip install --no-cache-dir --no-binary=llama-cpp-python llama-cpp-python
+          pip install --only-binary=:all: llvmlite numba || true
           pip install -r requirements.txt
           pip install pyinstaller
 
