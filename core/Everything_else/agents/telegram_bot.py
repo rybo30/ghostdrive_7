@@ -238,12 +238,14 @@ class TelegramBotGateway:
         task_processor: Optional[Callable] = None,
         db_name: str = "agent_state.db",
         key_path: Optional[str] = None,
-        shutdown_callback: Optional[Callable] = None
+        shutdown_callback: Optional[Callable] = None,
+        crash_callback: Optional[Callable[[str, str, Optional[int]], None]] = None
     ):
         self.bot_token = bot_token
         self.ram_manager = ram_manager
         self.task_processor = task_processor
         self.shutdown_callback = shutdown_callback
+        self.crash_callback = crash_callback
         self.default_chat_id: Optional[int] = None
         
         self.api_url = f"https://api.telegram.org/bot{self.bot_token}"
@@ -513,9 +515,11 @@ class TelegramBotGateway:
 
             except Exception as e:
                 logger.error(f"Error on Task #{task_id}: {e}", exc_info=True)
-                error_msg = f"Error executing task: {str(e)}"
+                error_msg = f"⚠️ Agent encountered an error on Task #{task_id}: {str(e)}"
                 self.send_message(chat_id, error_msg)
                 self.db.update_status(task_id, "FAILED", error_msg)
+                if self.crash_callback:
+                    self.crash_callback("TelegramQueueWorker", f"Task #{task_id} failed: {e}", chat_id)
 
 
 

@@ -93,6 +93,64 @@ class AgentToolRunner:
         self.registry = ToolRegistry()
         self.max_tokens = max_tokens
 
+
+
+    def _build_budgeted_prompt(
+        self,
+        builder_fn,
+        max_output_tokens: int,
+        user_history: Optional[List[str]] = None,
+        user_profile: Optional[Dict[str, Any]] = None,
+        tool_context: str = "",
+        stage_label: str = "Inference"
+    ) -> str:
+        """
+        Measures expected prompt tokens against RAMManager's context budget.
+        Progressively sheds temporary/non-essential context if the prompt is too large.
+        """
+        budget = self.ram_manager.get_available_input_tokens(reserved_output_tokens=max_output_tokens)
+        hist = list(user_history) if user_history else []
+        prof = dict(user_profile) if user_profile else None
+        tools_txt = tool_context or ""
+
+        # Attempt 0: Full context
+        prompt = builder_fn(hist, prof, tools_txt)
+        if self.ram_manager.estimate_tokens(prompt) <= budget:
+            return prompt
+
+        logger.warning(f"[ContextGuard:{stage_label}] Prompt exceeds {budget} token budget. Shedding temporary context...")
+
+        # Step 1: Trim historical conversation turns oldest-first, then drop completely
+        while hist:
+            hist.pop(0)
+            prompt = builder_fn(hist, prof, tools_txt)
+            if self.ram_manager.estimate_tokens(prompt) <= budget:
+                logger.info(f"[ContextGuard:{stage_label}] Fit achieved after trimming conversation history (remaining turns: {len(hist)}).")
+                return prompt
+
+        # Step 2: Drop operator profile context
+        if prof:
+            prof = None
+            prompt = builder_fn([], None, tools_txt)
+            if self.ram_manager.estimate_tokens(prompt) <= budget:
+                logger.info(f"[ContextGuard:{stage_label}] Fit achieved after shedding operator profile.")
+                return prompt
+
+        # Step 3: Truncate bulky tool outputs if present
+        if tools_txt and len(tools_txt) > 800:
+            while len(tools_txt) > 800:
+                tools_txt = tools_txt[: int(len(tools_txt) * 0.7)] + "\n...[Tool output truncated to prevent context overflow]..."
+                prompt = builder_fn([], None, tools_txt)
+                if self.ram_manager.estimate_tokens(prompt) <= budget:
+                    logger.info(f"[ContextGuard:{stage_label}] Fit achieved after truncating tool output.")
+                    return prompt
+
+        # Step 4: Last-resort hard character cap so llama_cpp never overflows n_ctx
+        max_chars = int(budget * 3.2)
+        logger.warning(f"[ContextGuard:{stage_label}] Applying hard character cap ({max_chars} chars) to prevent context crash.")
+        return prompt[:max_chars]
+
+
     def process_task(
         self, 
         prompt: str, 
@@ -167,15 +225,16 @@ class AgentToolRunner:
         active_tools: List[str],
         user_profile: Optional[Dict[str, Any]]
     ) -> Dict[str, Any]:
-        """Evaluates incoming user prompts with awareness of the operator profile."""
+        """Evaluates incoming user prompts and determines if external tools are required."""
         available_specs = [
             t for t in self.registry.get_tool_summaries()
             if t["name"] in active_tools
         ]
-        history_str = self._format_user_history(user_history)
-        profile_str = self._format_user_profile(user_profile)
 
-        eval_prompt = f"""You are an Intent Analysis Engine. Analyze the user's request, considering the operator's context, and determine if external tools are required.
+        def _build_s1(hist, prof, _):
+            history_str = self._format_user_history(hist)
+            profile_str = self._format_user_profile(prof)
+            return f"""You are an Intent Analysis Engine. Analyze the user's request and determine if external tools are required.
 Current Date: {current_time_str}
 
 {profile_str}{history_str}Available Tools:
@@ -191,6 +250,15 @@ Output STRICTLY JSON:
   "tools": ["tool_name"]
 }}
 ```"""
+
+        eval_prompt = self._build_budgeted_prompt(
+            builder_fn=_build_s1,
+            max_output_tokens=256,
+            user_history=user_history,
+            user_profile=None,  # Keep Stage 1 lean
+            stage_label="Stage1"
+        )
+
         try:
             raw_res = self.ram_manager.generate_response(
                 prompt=eval_prompt,
@@ -204,6 +272,9 @@ Output STRICTLY JSON:
             logger.error(f"Stage 1 Classification Error: {e}")
 
         return {"needs_tools": False, "intent": prompt, "tools": []}
+
+
+
 
     def _format_user_history(self, user_history: Optional[List[str]]) -> str:
         if not user_history:
@@ -223,18 +294,18 @@ Output STRICTLY JSON:
         user_profile: Optional[Dict[str, Any]] = None
     ) -> str:
         aggregated_outputs = []
-        history_str = self._format_user_history(user_history)
 
         for tool_name in tools:
             if tool_name not in self.registry.tools:
                 continue
             tool_spec = self.registry.tools[tool_name]["spec"]
-            
-            # Keep intermediate parameter extraction clean and mechanical
-            param_prompt = f"""You are a Tool Parameter Extractor for `{tool_name}`.
+
+            def _build_param(hist, _prof, _tools_ctx):
+                h_str = self._format_user_history(hist)
+                return f"""You are a Tool Parameter Extractor for `{tool_name}`.
 Current Date: {current_time_str}
 
-{history_str}Tool Specification:
+{h_str}Tool Specification:
 {json.dumps(tool_spec, indent=2)}
 
 Task/Request: "{prompt}"
@@ -246,6 +317,14 @@ Output STRICTLY JSON:
   "kwargs": {{}}
 }}
 ```"""
+
+            param_prompt = self._build_budgeted_prompt(
+                builder_fn=_build_param,
+                max_output_tokens=256,
+                user_history=user_history,
+                user_profile=None,
+                stage_label=f"Stage2-Params:{tool_name}"
+            )
 
             try:
                 param_raw = self.ram_manager.generate_response(
@@ -294,22 +373,33 @@ Output STRICTLY JSON:
                 extracted_urls.append(clean_u)
 
         persona_directives = system_prompt if system_prompt and system_prompt.strip() else "You are a helpful AI assistant."
-        profile_str = self._format_user_profile(user_profile)
 
-        synthesis_prompt = f"""System Persona & Directives:
+        def _build_s2_synth(hist, prof, tools_ctx):
+            h_str = self._format_user_history(hist)
+            p_str = self._format_user_profile(prof)
+            return f"""System Persona & Directives:
 {persona_directives}
 
-{profile_str}Synthesize a complete and helpful response based strictly on the tool execution outputs, tailored to the operator's profile and directives.
+{p_str}Synthesize a complete and helpful response based strictly on the tool execution outputs, tailored to the operator's profile and directives.
 CRITICAL INSTRUCTIONS:
 - Do NOT include inline URLs inside your core narrative text.
 - Rely on the facts present in the Tool Outputs.
 
 Current Date: {current_time_str}
-{history_str}Task: {prompt}
+{h_str}Task: {prompt}
 
-{combined_tool_context}
+{tools_ctx}
 
 Synthesis Response:"""
+
+        synthesis_prompt = self._build_budgeted_prompt(
+            builder_fn=_build_s2_synth,
+            max_output_tokens=self.max_tokens,
+            user_history=user_history,
+            user_profile=user_profile,
+            tool_context=combined_tool_context,
+            stage_label="Stage2-ToolSynth"
+        )
 
         try:
             synthesized_text = self.ram_manager.generate_response(
@@ -328,6 +418,10 @@ Synthesis Response:"""
             logger.error(f"Stage 2 Multi-Tool Synthesis Error: {e}")
             return f"Error synthesizing tool outputs: {str(e)}\n\nRaw Outputs:\n{combined_tool_context}"
 
+
+
+
+
     def _stage_2_direct_response_workflow(
         self, 
         prompt: str, 
@@ -338,19 +432,29 @@ Synthesis Response:"""
         user_history: Optional[List[str]] = None,
         user_profile: Optional[Dict[str, Any]] = None
     ) -> str:
-        history_str = self._format_user_history(user_history)
         persona_directives = system_prompt if system_prompt and system_prompt.strip() else "You are a helpful AI assistant."
-        profile_str = self._format_user_profile(user_profile)
 
-        direct_prompt = f"""System Persona & Directives:
+        def _build_s2_direct(hist, prof, _):
+            h_str = self._format_user_history(hist)
+            p_str = self._format_user_profile(prof)
+            return f"""System Persona & Directives:
 {persona_directives}
 
-{profile_str}Today's Date: {current_time_str}
+{p_str}Today's Date: {current_time_str}
 Intent: {intent}
 
-{history_str}Task / Request: {prompt}
+{h_str}Task / Request: {prompt}
 
 Response:"""
+
+        direct_prompt = self._build_budgeted_prompt(
+            builder_fn=_build_s2_direct,
+            max_output_tokens=self.max_tokens,
+            user_history=user_history,
+            user_profile=user_profile,
+            stage_label="Stage2-Direct"
+        )
+
         try:
             return self.ram_manager.generate_response(
                 prompt=direct_prompt,
@@ -360,6 +464,9 @@ Response:"""
         except Exception as e:
             logger.error(f"Stage 2 Direct Response Error: {e}")
             return f"Error generating response: {str(e)}"
+
+
+
 
     def _clean_response_string(self, text: str) -> str:
         if not isinstance(text, str):
@@ -386,12 +493,13 @@ Response:"""
                 draft_response = self._extract_text_from_dict(parsed)
 
         persona_directives = system_prompt if system_prompt and system_prompt.strip() else "You are a helpful AI assistant."
-        profile_str = self._format_user_profile(user_profile)
 
-        proofread_prompt = f"""System Persona & Directives:
+        def _build_s3(_hist, prof, _tools_ctx):
+            p_str = self._format_user_profile(prof)
+            return f"""System Persona & Directives:
 {persona_directives}
 
-{profile_str}Format the draft into clean plain text for messaging while adhering strictly to the System Persona & Directives and Operator Profile context.
+{p_str}Format the draft into clean plain text for messaging while adhering strictly to the System Persona & Directives and Operator Profile context.
 
 STRICT RULES:
 1. Maintain the specified persona, tone, vocabulary, and response style.
@@ -410,6 +518,14 @@ Output format:
   "Second message block..."
 ]
 ```"""
+
+        proofread_prompt = self._build_budgeted_prompt(
+            builder_fn=_build_s3,
+            max_output_tokens=self.max_tokens,
+            user_history=None,
+            user_profile=user_profile,
+            stage_label="Stage3-Proofread"
+        )
 
         try:
             raw_proof = self.ram_manager.generate_response(
@@ -430,6 +546,9 @@ Output format:
             logger.error(f"Stage 3 Proofread Error: {e}")
 
         return [self._clean_response_string(draft_response)]
+
+
+
 
     def _extract_text_from_dict(self, data: Dict[str, Any]) -> str:
         parts = []
