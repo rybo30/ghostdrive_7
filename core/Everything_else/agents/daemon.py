@@ -464,14 +464,32 @@ class MultiAgentDaemonHUD(QWidget):
                 db_name=db_filename,
                 key_path=key_path,
                 shutdown_callback=self.trigger_daemon_kill_switch,
-                crash_callback=lambda src, err, cid, name=agent_name: self.crash_signal.emit(f"{name} ({src})", err, cid)
+                crash_callback=lambda src, err, cid, name=agent_name: self.crash_signal.emit(f"{name} ({src})", err, cid),
+                owner_chat_ids=config.get("telegram_owner_ids") or [],
             )
 
             gateway.start()
             self.gateways[agent_id] = gateway
+
+            if gateway.pairing_code:
+                self._show_pairing_prompt(agent_name, gateway.pairing_code)
             logging.info(f"Telegram Gateway wired & active for agent '{agent_name}' with encrypted state support.")
 
 
+
+    def _show_pairing_prompt(self, agent_name: str, code: str):
+        """Shows the one-time code the owner must send to the bot to pair with it."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("Pair Telegram Agent")
+        box.setText(f"'{agent_name}' has no owner yet and is ignoring all messages.")
+        box.setInformativeText(
+            f"From your own Telegram account, send this to the bot:\n\n/pair {code}\n\n"
+            "The code changes every time the daemon starts until pairing succeeds."
+        )
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.setStandardButtons(QMessageBox.Ok)
+        box.open()  # Non-blocking
 
     def process_incoming_task(self, agent_config: dict, prompt: str, chat_id: int, user_history: list = None) -> list:
         agent_name = agent_config.get("agent_name", "Agent")
@@ -609,7 +627,7 @@ class MultiAgentDaemonHUD(QWidget):
         # Notify via Telegram if a gateway has an active or fallback chat_id
         for gateway in self.gateways.values():
             target_chat = chat_id or gateway.get_fallback_chat_id()
-            if target_chat:
+            if target_chat and gateway.is_authorized(target_chat):
                 try:
                     gateway.send_message(target_chat, alert_text)
                 except Exception:

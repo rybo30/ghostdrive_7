@@ -94,7 +94,9 @@ def build_agent_payload(
     mail_user: str | None = None,
     mail_pass: str | None = None,
     mail_server: str | None = None,
-    target_dir: str | Path = DEFAULT_USB_FLEET_DIR
+    target_dir: str | Path = DEFAULT_USB_FLEET_DIR,
+    telegram_owner_ids: list[int] | None = None,  # Chats allowed to use the bot; empty = pair at runtime
+
 ) -> tuple[dict, Path, Path | None]:
     """
     Validates model existence, constructs the config payload, and writes it to disk.
@@ -135,6 +137,7 @@ def build_agent_payload(
         "deployed_host": socket.gethostname(),
         "system_prompt": system_prompt.strip(),
         "telegram_bot_token": telegram_token.strip(),
+        "telegram_owner_ids": [int(c) for c in (telegram_owner_ids or [])],
         "model_path": model_filename_only,
         "scheduled_ping": scheduled_ping or {},
         "user_profile": resolved_profile,  # <--- Automatically embedded and encrypted

@@ -12,6 +12,8 @@ import logging
 import socket
 import shutil
 import signal
+import hmac
+import secrets
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -27,6 +29,10 @@ AGENTS_DIR = os.path.abspath(os.path.join(USER_HOME, ".ghostdrive", "agents"))
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("TelegramBotGateway")
+
+PAIRED_OWNER_KEY = "paired_owner_chat_id"
+MAX_PAIR_ATTEMPTS = 5          # Wrong /pair codes before pairing locks until restart
+KILL_CONFIRM_WINDOW_SEC = 60   # Time allowed between /kill and /kill CONFIRM
 
 
 class TelegramQueueDB:
@@ -71,6 +77,7 @@ class TelegramQueueDB:
                     temp_conn = sqlite3.connect(":memory:", check_same_thread=False)
                     temp_conn.deserialize(decrypted_bytes)
                     self.conn = temp_conn
+                    self._init_schema()  # Adds tables missing from older state files
                     logger.info(f"[DB] Successfully decrypted and loaded conversation state from {self.enc_path.name}")
                 else:
                     logger.info(f"[DB] Initializing fresh encrypted conversation state at launch: {self.enc_path.name}")
@@ -95,7 +102,30 @@ class TelegramQueueDB:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
         self.conn.commit()
+
+    def get_setting(self, key: str) -> Optional[str]:
+        with self.db_lock:
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
+            row = cursor.fetchone()
+            return row[0] if row else None
+
+    def set_setting(self, key: str, value: str):
+        with self.db_lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+        self.save_and_encrypt()
 
     def save_and_encrypt(self):
         if not self.key_path.exists():
@@ -239,7 +269,8 @@ class TelegramBotGateway:
         db_name: str = "agent_state.db",
         key_path: Optional[str] = None,
         shutdown_callback: Optional[Callable] = None,
-        crash_callback: Optional[Callable[[str, str, Optional[int]], None]] = None
+        crash_callback: Optional[Callable[[str, str, Optional[int]], None]] = None,
+        owner_chat_ids: Optional[List[Any]] = None,
     ):
         self.bot_token = bot_token
         self.ram_manager = ram_manager
@@ -247,15 +278,40 @@ class TelegramBotGateway:
         self.shutdown_callback = shutdown_callback
         self.crash_callback = crash_callback
         self.default_chat_id: Optional[int] = None
-        
+
         self.api_url = f"https://api.telegram.org/bot{self.bot_token}"
-        
+
         abs_agents_dir = os.path.abspath(AGENTS_DIR)
         os.makedirs(abs_agents_dir, exist_ok=True)
-        
+
         self.db_path = os.path.abspath(os.path.join(abs_agents_dir, db_name))
         self.db = TelegramQueueDB(self.db_path, key_path=key_path)
-        
+
+        # --- Owner authorization ---
+        # Only these chats may talk to the agent. They come from the agent config
+        # (telegram_owner_ids) plus an owner paired at runtime with /pair <code>.
+        self.owner_chat_ids = set()
+        for cid in owner_chat_ids or []:
+            try:
+                self.owner_chat_ids.add(int(cid))
+            except (TypeError, ValueError):
+                logger.warning(f"[Auth] Ignoring invalid owner chat id in config: {cid!r}")
+        paired = self.db.get_setting(PAIRED_OWNER_KEY)
+        if paired:
+            try:
+                self.owner_chat_ids.add(int(paired))
+            except ValueError:
+                pass
+
+        self.pairing_code: Optional[str] = None
+        self.failed_pair_attempts = 0
+        if not self.owner_chat_ids:
+            self.pairing_code = secrets.token_hex(4).upper()
+        else:
+            self.default_chat_id = min(self.owner_chat_ids)
+
+        self._pending_kill: Dict[int, float] = {}
+
         self.last_update_id = 0
         self.is_running = False
         self.start_timestamp = time.time()
@@ -277,8 +333,13 @@ class TelegramBotGateway:
         
         self._worker_thread = threading.Thread(target=self._process_queue_loop, daemon=True)
         self._worker_thread.start()
-        
+
         logger.info("Telegram Bot Gateway running.")
+        if self.pairing_code:
+            logger.warning(
+                f"[Auth] No owner paired. Send '/pair {self.pairing_code}' to the bot "
+                "from your own Telegram account. Until then, all messages are ignored."
+            )
 
     def stop(self):
         self.is_running = False
@@ -395,17 +456,60 @@ class TelegramBotGateway:
                 logger.warning(f"Polling exception: {e}")
                 time.sleep(2)
 
+    def is_authorized(self, chat_id: Any) -> bool:
+        try:
+            return int(chat_id) in self.owner_chat_ids
+        except (TypeError, ValueError):
+            return False
+
+    def _try_pair(self, msg: dict, chat_id: int, text: str) -> None:
+        """Handles '/pair <code>' from an unauthorized chat while no owner is set."""
+        if not self.pairing_code or self.failed_pair_attempts >= MAX_PAIR_ATTEMPTS:
+            return
+        if msg.get("chat", {}).get("type") != "private":
+            return  # Never let a group chat become the owner
+
+        parts = text.split()
+        if len(parts) != 2 or parts[0] != "/pair":
+            return
+
+        if hmac.compare_digest(parts[1].strip().upper(), self.pairing_code):
+            self.owner_chat_ids.add(int(chat_id))
+            self.default_chat_id = int(chat_id)
+            self.pairing_code = None
+            self.db.set_setting(PAIRED_OWNER_KEY, str(int(chat_id)))
+            logger.info(f"[Auth] Paired owner chat {chat_id}. All other chats will be ignored.")
+            self.send_message(chat_id, "✅ Paired. This agent now only responds to you.")
+        else:
+            self.failed_pair_attempts += 1
+            logger.warning(
+                f"[Auth] Wrong pairing code from chat {chat_id} "
+                f"({self.failed_pair_attempts}/{MAX_PAIR_ATTEMPTS})."
+            )
+            if self.failed_pair_attempts >= MAX_PAIR_ATTEMPTS:
+                self.pairing_code = None
+                logger.warning("[Auth] Too many wrong pairing codes. Pairing disabled until restart.")
+            self.send_message(chat_id, "Pairing failed.")
+
     def _handle_update(self, update: dict):
         if "message" in update:
             msg = update["message"]
             chat_id = msg["chat"]["id"]
+            text = (msg.get("text") or msg.get("caption") or "").strip()
+
+            # Authorization gate: nothing below runs for chats that aren't the owner.
+            if not self.is_authorized(chat_id):
+                if text.startswith("/pair"):
+                    self._try_pair(msg, chat_id, text)
+                else:
+                    logger.warning(f"[Auth] Ignored message from unauthorized chat {chat_id}.")
+                return
+
             self.default_chat_id = chat_id  # Track default chat ID for autonomous background pings
-            
+
             message_id = msg["message_id"]
             msg_date = msg.get("date", 0)
             user_name = msg.get("from", {}).get("first_name", "User")
-            
-            text = msg.get("text", msg.get("caption", "")).strip()
 
             # Handle attachments automatically
             if "document" in msg:
@@ -448,7 +552,20 @@ class TelegramBotGateway:
 
             if text == "/kill":
                 if msg_date >= (self.start_timestamp - 5):
+                    self._pending_kill[chat_id] = time.time()
+                    self.send_message(
+                        chat_id,
+                        "⚠️ This wipes ~/.ghostdrive and powers off the host. "
+                        f"Send /kill CONFIRM within {KILL_CONFIRM_WINDOW_SEC}s to proceed.",
+                    )
+                return
+
+            if text == "/kill CONFIRM":
+                requested_at = self._pending_kill.pop(chat_id, None)
+                if requested_at and time.time() - requested_at <= KILL_CONFIRM_WINDOW_SEC:
                     self._execute_kill_switch(chat_id)
+                else:
+                    self.send_message(chat_id, "No pending /kill request. Send /kill first.")
                 return
 
             task_id = self.db.enqueue_message(chat_id, message_id, user_name, text)
@@ -466,6 +583,11 @@ class TelegramBotGateway:
             task_id = task["id"]
             chat_id = task["chat_id"]
             message_text = task["message_text"]
+
+            if not self.is_authorized(chat_id):
+                # Left over from before owner checks existed, or from a removed owner
+                self.db.update_status(task_id, "SKIPPED", "Ignored: chat is not authorized.")
+                continue
 
             if message_text.strip() == "/shutdown":
                 self.db.update_status(task_id, "SKIPPED", "Ignored shutdown command.")
@@ -555,16 +677,22 @@ class TelegramBotGateway:
         if not target_chat:
             logger.warning("[Gateway] Cannot send proactive message: No target chat_id available.")
             return False
+        if not self.is_authorized(target_chat):
+            logger.warning(f"[Auth] Refused proactive message to unauthorized chat {target_chat}.")
+            return False
         return self.send_message(target_chat, text)
 
 
 
     def get_fallback_chat_id(self) -> Optional[int]:
         """Recovers default_chat_id from memory or SQLite queue DB."""
-        if self.default_chat_id:
+        if self.default_chat_id and self.is_authorized(self.default_chat_id):
             return self.default_chat_id
-        
+
         recovered_id = self.db.get_last_active_chat_id()
-        if recovered_id:
+        if recovered_id and self.is_authorized(recovered_id):
             self.default_chat_id = recovered_id
-        return recovered_id
+            return recovered_id
+
+        # Fall back to a known owner rather than whoever wrote to the bot last
+        return min(self.owner_chat_ids) if self.owner_chat_ids else None
