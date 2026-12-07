@@ -23,7 +23,8 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-OutputDir=output
+; Relative paths resolve from this script's folder, so ..\output is the repo root's output\.
+OutputDir=..\output
 OutputBaseFilename=GhostDrive-Setup-x64
 Compression=lzma2
 SolidCompression=yes

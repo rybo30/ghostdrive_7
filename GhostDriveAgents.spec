@@ -34,6 +34,9 @@ a = Analysis(
         'cryptography.fernet',
         'psutil',
         'requests',
+        'bs4',          # web_search, web_reader, market_* tools
+        'pypdf',        # document_reader_tool (imported inside a function)
+        'docx',         # document_reader_tool (imported inside a function)
         'yaml',
         'sqlite3',
         'json',
